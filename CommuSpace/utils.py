@@ -499,6 +499,12 @@ def cal_K_neighboorhood(
     sigma_factor: float = 1 / 3,   # 分位数 q ∈ (0,1)
     eps: float = 1e-8,
     return_format: str = "csc",    # "csc" or "csr"
+    method: str = "knn",
+    radius: float = None,
+    max_neighbors: int = None,
+    max_edges: int = None,
+    radius_chunk_size: int = 10000,
+    delaunay_qhull_options: str = None,
 ):
     """
     Returns
@@ -509,10 +515,14 @@ def cal_K_neighboorhood(
     """
     X = np.asarray(cell_sort_loc)
     n = X.shape[0]
-    if k < 1:
-        raise ValueError("k must be >= 1")
-    if n <= k:
-        raise ValueError(f"Need N > k. Got N={n}, k={k}")
+    method = str(method).lower().strip()
+    if method not in ("knn", "radius", "delaunay"):
+        raise ValueError("method must be one of: 'knn', 'radius', 'delaunay'")
+    if method == "knn":
+        if k < 1:
+            raise ValueError("k must be >= 1")
+        if n <= k:
+            raise ValueError(f"Need N > k. Got N={n}, k={k}")
     if normalization and not (0.0 < sigma_factor < 1.0):
         raise ValueError("sigma_factor must be in (0,1) when normalization=True")
     if return_format not in ("csc", "csr"):
@@ -523,6 +533,41 @@ def cal_K_neighboorhood(
         labels = np.asarray(cell_types)
         if labels.shape[0] != n:
             raise ValueError("cell_types length must equal number of cells (N).")
+
+    # The original KNN implementation below remains the default path.  The
+    # validated radius/Delaunay graph extension is shared with communication.py
+    # returns the same six sparse matrices expected by this legacy function.
+    if method != "knn":
+        from .communication import build_spatial_graph
+
+        graph = build_spatial_graph(
+            X,
+            k=k,
+            cell_types=labels,
+            kernel="exponential",
+            sigma_factor=sigma_factor,
+            eps=eps,
+            method=method,
+            radius=radius,
+            max_neighbors=max_neighbors,
+            max_edges=max_edges,
+            radius_chunk_size=radius_chunk_size,
+            delaunay_qhull_options=delaunay_qhull_options,
+        )
+        A = graph.adjacency
+        A_same = graph.same_type_adjacency
+        if normalization:
+            W = graph.weights
+            W_same = graph.same_type_weights
+        else:
+            W = graph.distances
+            W_same = graph.distances.multiply(A_same).tocsr()
+        eye = sp.identity(n, format="csr", dtype=np.float32)
+        A1 = (A + eye).tocsr()
+        A_same1 = (A_same + eye).tocsr()
+        if return_format == "csc":
+            return A.tocsc(), A1.tocsc(), W.tocsc(), A_same.tocsc(), A_same1.tocsc(), W_same.tocsc()
+        return A.tocsr(), A1, W.tocsr(), A_same.tocsr(), A_same1, W_same.tocsr()
 
     # ---------- KNN（dense 输出：distances/indices 为 (N,k)；后续全 sparse） ----------
     nbrs = NearestNeighbors(n_neighbors=k + 1, algorithm="auto").fit(X)
@@ -613,8 +658,9 @@ def cal_K_neighboorhood(
         D = sp.coo_matrix((w, (rows, cols)), shape=(n, n), dtype=np.float32).tocsr()
         D.sum_duplicates()
 
-        # 对称化：W = (D + D^T)/2
-        W = (D + D.T) * 0.5
+        # Similarity weights retain the historical mean symmetrization;
+        # physical distances preserve the retained value on an undirected edge.
+        W = (D + D.T) * 0.5 if normalization else D.maximum(D.T)
         W.sum_duplicates()
         W.eliminate_zeros()
 
@@ -653,7 +699,7 @@ def cal_K_neighboorhood(
             D_same = sp.coo_matrix((ws, (rs, cs)), shape=(n, n), dtype=np.float32).tocsr()
             D_same.sum_duplicates()
 
-            W_same = (D_same + D_same.T) * 0.5
+            W_same = (D_same + D_same.T) * 0.5 if normalization else D_same.maximum(D_same.T)
             W_same.sum_duplicates()
             W_same.eliminate_zeros()
 
@@ -730,6 +776,12 @@ def lr_calculation(X_l, R_weighted, ligands, receptors, L):
 
 
 def cell_type_abundace(adata, ct_vec, dist_weight_matrix):
+    """Return row-normalized neighboring cell-type frequencies.
+
+    The matrix is treated as an already transformed nonnegative weight matrix;
+    no inverse-distance transformation is applied here.
+    """
+
     n_cells = adata.shape[0]
     le = LabelEncoder()
     label_ids = le.fit_transform(ct_vec)
@@ -738,10 +790,7 @@ def cell_type_abundace(adata, ct_vec, dist_weight_matrix):
         (np.ones(n_cells, dtype=np.float32), (np.arange(n_cells), label_ids)),
         shape=(n_cells, k_ct), dtype=np.float32)
 
-    # 3) 距离 -> 1/d 权重（防 0，用 eps；可选裁剪极端大权重）
-    eps = 1e-8
-    W = dist_weight_matrix.tocsr().astype(np.float32).copy()  # 现为“距离”的稀疏矩阵
-    W.data = 1.0 / np.maximum(W.data, eps)                    # 变成 1/d 权重
+    W = sp.csr_matrix(dist_weight_matrix, dtype=np.float32)
 
 
     ct_weighted_counts = W @ M   # (N x C)
@@ -760,313 +809,151 @@ def cal_cell_L_R(
     lr_prior,
     cell_type_col,
     k=10,
-    weights_joint=1,
-    smoothing_ct=False,
+    smoothing_ct=None,
     smooth_para=0.5,
-    normalization_dist=False,
-    sigma_factor_dist=1/3,
-    log_trans=True,
+    sigma_factor_dist=1 / 3,
+    log_trans=None,
     mode="sender",
-    eps=1e-12,
+    spatial_method="knn",
+    spatial_radius=None,
+    spatial_max_neighbors=None,
+    spatial_max_edges=None,
+    spatial_radius_chunk_size=10000,
+    spatial_delaunay_qhull_options=None,
+    estimator="stMLnet",
+    kernel="exponential",
+    kernel_scale=1.0,
+    isolated_policy="preserve_input",
+    kh=0.5,
+    hill_n=1.0,
+    cell_pair_scores=None,
+    receiver_adjacency=None,
 ):
-    """
-    计算基于空间邻域的 ligand-receptor 通讯张量，并支持不同 mode。
+    """Build and return the cell-level communication tensor.
 
-    Parameters
-    ----------
-    mode : str
-        - "sender"   : 当前细胞作为 ligand 发送者，邻域某类细胞作为 receptor 接收者
-                       输出 O_tensor_trs shape = (n_cells, K, m)
-        - "receiver" : 当前细胞作为 receptor 接收者，邻域某类细胞作为 ligand 发送者
-                       输出 O_tensor_trs shape = (n_cells, K, m)
-        - "both"     : 同时计算 sender + receiver，并在最后一维拼接
-                       输出 O_tensor_trs shape = (n_cells, K, 2m)
-
-    Returns
-    -------
-    O_tensor_trs
-        - sender / receiver: (n_cells, K, m)
-        - both:             (n_cells, K, 2m)
-
-    ct_abundace_mat
-        细胞类型 abundance 矩阵
-
-    O_tensor_final
-        - sender / receiver: (n_cells, K, m+1)
-        - both:             (n_cells, K, 2m+1)
-
-    cell_names
-    cell_type_names
-    lr_pair
-        - sender / receiver: ["L_R", ..., "ct_abundace"]
-        - both:             ["L_R_sender", ..., "L_R_receiver", ..., "ct_abundace"]
+    The public function name remains cal_cell_L_R. It combines spatial
+    graph construction, distance kernels and CCI estimators while returning
+    (communication_tensor, cell_names, cell_type_names, lr_pairs).
     """
 
-    # ---------------- 0) 基本信息 ----------------
-    cell_names = list(adata.obs_names.values)
-    gene_names = list(adata.var_names.values)
+    from .communication import build_communication_tensor
 
-    n_cells = adata.shape[0]
-    cell_type_names = np.unique(adata.obs[cell_type_col])
-    cell_type = np.array(adata.obs[cell_type_col])
-    K = len(cell_type_names)
-
-    mode = mode.lower().strip()
-    if mode not in ("sender", "receiver", "both"):
-        raise ValueError('mode must be "sender", "receiver", or "both"')
-
-    # ---------------- 1) 邻域图 ----------------
-    print("Calculation of cell-cell neighborhood matrix....")
-    cell_sort_loc = adata.obsm["spatial"]
-
-    ad_matrix, ad_matrix_diag_one, dist_weight_matrix, _, _, _ = cal_K_neighboorhood(
-        cell_sort_loc,
-        k,
-        normalization=normalization_dist,
+    result = build_communication_tensor(
+        adata,
+        lr_prior,
+        estimator=estimator,
+        cell_type_col=cell_type_col,
+        k=k,
+        kernel=kernel,
+        kernel_scale=kernel_scale,
         sigma_factor=sigma_factor_dist,
+        spatial_method=spatial_method,
+        spatial_radius=spatial_radius,
+        spatial_max_neighbors=spatial_max_neighbors,
+        spatial_max_edges=spatial_max_edges,
+        spatial_radius_chunk_size=spatial_radius_chunk_size,
+        spatial_delaunay_qhull_options=spatial_delaunay_qhull_options,
+        smooth=smoothing_ct,
+        alpha=smooth_para,
+        isolated_policy=isolated_policy,
+        mode=mode,
+        log_trans=log_trans,
+        kh=kh,
+        hill_n=hill_n,
+        cell_pair_scores=cell_pair_scores,
+        receiver_adjacency=receiver_adjacency,
     )
-
-    # ---------------- 2) 表达平滑 ----------------
-    print("Smoothing the gene expression data....")
-    if smoothing_ct:
-        _, _, _, ad_matrix_ct, _, _ = cal_K_neighboorhood(
-            cell_sort_loc,
-            k,
-            cell_types=cell_type,
-            normalization=normalization_dist,
-            sigma_factor=sigma_factor_dist,
-        )
-        scale_exp = adata.X
-        scale_ad_matrix = scale_ad_mat(ad_matrix_ct)
-        smooth_exp = scale_exp * (1 - smooth_para) + scale_ad_matrix.multiply(smooth_para) @ scale_exp
-    else:
-        smooth_exp = adata.X
-
-    # ---------------- 3) 距离/相似度矩阵 ----------------
-    print("Calculation of CCI....")
-    D_tmp = dist_weight_matrix.multiply(ad_matrix)
-    D_inv = D_tmp.copy()
-
-    if not normalization_dist:
-        
-        D_inv.data = 1.0 / (D_inv.data + eps)
-    # 若 normalization_dist=True，则 dist_weight_matrix 已经是 exp(-d/sigma)，直接用
-
-    # ---------------- 4) ligand / receptor 子矩阵 ----------------
-    print("Calculation of cell ligands and receptor signal")
-    ligands, receptors, L = lr_to_spar_mat(lr_prior)
-
-    l_index = [np.where(np.array(gene_names) == x)[0][0] for x in ligands]
-    X_l = smooth_exp[:, l_index]   # (n x p)
-
-    r_index = [np.where(np.array(gene_names) == x)[0][0] for x in receptors]
-    X_r = smooth_exp[:, r_index]   # (n x u)
-
-    num_LR_used = int(np.sum(L.todense()))
-
-    # ---------------- 5) 核心：按 mode 计算 (K x n x m) ----------------
-    def _compute_mode_tensor(running_mode):
-        """
-        running_mode: "sender" or "receiver"
-
-        Returns
-        -------
-        O_mode : np.ndarray
-            shape = (K, n_cells, num_LR_used)
-        lr_pair_base : list[str]
-            长度为 m 的 LR pair 名称，只在 i=0 时生成
-        """
-        O_mode = np.zeros((K, n_cells, num_LR_used), dtype=np.float32)
-        lr_pair_base = None
-
-        for i, class_id in enumerate(cell_type_names):
-
-            cell_mask = (cell_type == class_id).astype(np.float32)
-            M_k = sp.diags(cell_mask)   # (n x n)
-
-
-            D_masked = D_inv @ M_k      # (n x n)
-
-            if running_mode == "sender":
-
-                R_weighted = D_masked @ X_r   # (n x u)
-
-
-                if i == 0:
-                    tmp, lr_pair_base = lr_calculation(X_l, R_weighted, ligands, receptors, L)
-                else:
-                    tmp, _ = lr_calculation(X_l, R_weighted, ligands, receptors, L)
-
-            elif running_mode == "receiver":
-
-                L_weighted = D_masked @ X_l   # (n x p)
-
-
-                if i == 0:
-                    tmp, lr_pair_base = lr_calculation(L_weighted, X_r, ligands, receptors, L)
-                else:
-                    tmp, _ = lr_calculation(L_weighted, X_r, ligands, receptors, L)
-
-            else:
-                raise ValueError("running_mode must be 'sender' or 'receiver'")
-
-            O_mode[i, :, :] = tmp
-
-        return O_mode, lr_pair_base
-
-    # ---------------- 6) 根据 mode 组装输出 ----------------
-    if mode == "sender":
-        O_sender, lr_pair_base = _compute_mode_tensor("sender")   # (K, n, m)
-        O_tensor_trs = O_sender.transpose(1, 0, 2)                # (n, K, m)
-        lr_pair = lr_pair_base[:]
-
-    elif mode == "receiver":
-        O_receiver, lr_pair_base = _compute_mode_tensor("receiver")
-        O_tensor_trs = O_receiver.transpose(1, 0, 2)
-        lr_pair = lr_pair_base[:]
-
-    else:  # mode == "both"
-        O_sender, lr_pair_base = _compute_mode_tensor("sender")
-        O_receiver, _ = _compute_mode_tensor("receiver")
-
-        O_sender_trs = O_sender.transpose(1, 0, 2)    # (n, K, m)
-        O_receiver_trs = O_receiver.transpose(1, 0, 2)  # (n, K, m)
-
-        O_tensor_trs = np.concatenate([O_sender_trs, O_receiver_trs], axis=2)  # (n, K, 2m)
-        lr_pair = [f"{x}_sender" for x in lr_pair_base] + [f"{x}_receiver" for x in lr_pair_base]
-
-    # ---------------- 7) log transform ----------------
-    if log_trans:
-        if sp.issparse(O_tensor_trs):
-            data = O_tensor_trs.data
-            O_tensor_trs.data = np.log1p(data).astype(np.float32, copy=False)
-            O_tensor_trs.eliminate_zeros()
-        else:
-            O_tensor_trs = np.asarray(O_tensor_trs)
-            O_tensor_trs = np.maximum(O_tensor_trs, 0.0)
-            O_tensor_trs = np.log1p(O_tensor_trs).astype(np.float32, copy=False)
-
-    # ---------------- 8) cell type abundance ----------------
-    print("Calculation of cell type abundace")
-    ct_abundace_mat = cell_type_abundace(adata, cell_type, dist_weight_matrix)
-
-    print("Joint the tensor and matrix")
-    denom_tensor = O_tensor_trs.sum()
-    O_tensor_normal = O_tensor_trs / (denom_tensor + 1e-12)
-
-    denom_mat = ct_abundace_mat.sum()
-    ct_abundace_norm = ct_abundace_mat / (denom_mat + 1e-12) * weights_joint
-
-    ct_abundace_tensor = ct_abundace_norm.toarray()[..., None]
-
-    O_tensor_final = np.concatenate([O_tensor_normal, ct_abundace_tensor], axis=2)
-    lr_pair.append("ct_abundace")
-
     return (
-        O_tensor_trs,
-        ct_abundace_mat,
-        O_tensor_final,
-        cell_names,
-        cell_type_names,
-        lr_pair,
+        result.tensor,
+        result.cell_names.tolist(),
+        result.cell_type_names,
+        result.lr_pairs,
     )
 
-
-    
-
-def select_ct_LR(O, num_common_select = 200):
-    ct_L_R = O.columns.tolist()
-    ct_vector = [s.split('_')[0] for s in ct_L_R]
+def select_ct_LR(O, num_common_select=200):
+    """Select common and cell-type-specific LR channels for legacy analyses."""
+    ct_l_r = O.columns.tolist()
+    ct_vector = [s.split('_')[0] for s in ct_l_r]
     ct_names = np.unique(ct_vector)
-    LR_vector = ['_'.join(s.split('_')[1:]) for s in ct_L_R]
-    uni_LR, num_LR = np.unique(LR_vector, return_counts=True)
-    common_LR = uni_LR[num_LR == len(ct_names)]
-    
-    index_common = pd.Series(LR_vector).isin(common_LR)
-    common_ct_LR = np.array(ct_L_R)[index_common].tolist()
-    unique_ct_LR = pd.Series(ct_L_R)[~pd.Series(ct_L_R).isin(common_ct_LR)].tolist()
-    
-    O_common = O[common_ct_LR]
-    O_unique = O[unique_ct_LR]
-    
-    ###################################### common genes selection #####################################x
-    O_common_tmp = np.zeros((len(ct_names), O.shape[0], len(common_LR)))
-    cell_type_tmp = []
+    lr_vector = ['_'.join(s.split('_')[1:]) for s in ct_l_r]
+    unique_lr, num_lr = np.unique(lr_vector, return_counts=True)
+    common_lr = unique_lr[num_lr == len(ct_names)]
+
+    index_common = pd.Series(lr_vector).isin(common_lr)
+    common_ct_lr = np.asarray(ct_l_r)[index_common].tolist()
+    unique_ct_lr = pd.Series(ct_l_r)[~pd.Series(ct_l_r).isin(common_ct_lr)].tolist()
+    common = O[common_ct_lr]
+    unique = O[unique_ct_lr]
+
+    common_values = np.zeros((len(ct_names), O.shape[0], len(common_lr)))
+    cell_type_values = []
     target_sum = 1e3
     for i, ct in enumerate(ct_names):
-        index_ct = [f'{ct}_{i}' for i in common_LR]
-        matrix_created = np.array(O_common[index_ct])
-        # total_row = np.sum(matrix_created, axis = 1)
-        # matrix_filter = matrix_created[total_row != 0, :]
-        total_col = np.sum(matrix_created, axis = 0)
+        index_ct = [f'{ct}_{i}' for i in common_lr]
+        matrix_created = np.asarray(common[index_ct])
+        total_col = np.sum(matrix_created, axis=0)
         matrix_normalized = (matrix_created / total_col) * target_sum
-        O_common_tmp[i,:,:]= matrix_normalized
-        cell_type_tmp.append(np.repeat(ct, matrix_created.shape[0]))
-        
-    
-    O_common_tmp = O_common_tmp.reshape(len(ct_names) * O.shape[0], len(common_LR))
-    total_row = np.sum(O_common_tmp, axis=1)
-    O_common_created = O_common_tmp[total_row != 0, :]
-    cell_type_tmp = np.concatenate(cell_type_tmp)
-    cell_type_created = np.array(cell_type_tmp)[total_row != 0].tolist()
-    
-    #### select cell type unique LR
-    adata_common = ad.AnnData(O_common_created, var = pd.DataFrame(index = common_LR))
+        common_values[i, :, :] = matrix_normalized
+        cell_type_values.append(np.repeat(ct, matrix_created.shape[0]))
+
+    common_values = common_values.reshape(len(ct_names) * O.shape[0], len(common_lr))
+    total_row = np.sum(common_values, axis=1)
+    common_created = common_values[total_row != 0, :]
+    cell_type_created = np.asarray(np.concatenate(cell_type_values))[total_row != 0].tolist()
+
+    adata_common = ad.AnnData(common_created, var=pd.DataFrame(index=common_lr))
     sc.pp.log1p(adata_common)
     adata_common.obs['cell_type'] = cell_type_created
-    
-
-
-
-    sc.tl.rank_genes_groups(adata = adata_common, groupby = 'cell_type', method = 'wilcoxon')
-
-
+    sc.tl.rank_genes_groups(adata=adata_common, groupby='cell_type', method='wilcoxon')
     result = adata_common.uns['rank_genes_groups']
 
-
-    groups = result['names'].dtype.names  # 获取所有组名
     all_genes = []
-
-    for group in groups:
-        # 获取每个组的基因信息
+    for group in result['names'].dtype.names:
         group_genes = pd.DataFrame({
             'gene': result['names'][group],
             'pval': result['pvals'][group],
             'adj_pval': result['pvals_adj'][group],
-            'group': group  # 添加组名信息
+            'group': group,
         })
-        # 筛选条件：pval < 0.05 且 adj_pval < 0.1
-        filtered_genes = group_genes[(group_genes['pval'] < 0.05) & (group_genes['adj_pval'] < 0.1)]
-        if filtered_genes.shape[0] <= 200:
-            top_genes_tmp = filtered_genes['gene'].values
-            top_genes = [f'{group}_{i}' for i in top_genes_tmp]
+        filtered = group_genes[(group_genes['pval'] < 0.05) & (group_genes['adj_pval'] < 0.1)]
+        if filtered.shape[0] <= num_common_select:
+            top_genes_tmp = filtered['gene'].values
         else:
-            top_genes_tmp = filtered_genes.sort_values(by='adj_pval').head(200)
-            top_genes = [f'{group}_{i}' for i in top_genes_tmp['gene'].values]
-        all_genes.append(top_genes)
-    
-    all_genes_common =  np.concatenate(all_genes).tolist()
-    ###################################### common genes selection #####################################
-    ###################################### unique genes selection #####################################
+            top_genes_tmp = filtered.sort_values(by='adj_pval').head(num_common_select)['gene'].values
+        all_genes.append([f'{group}_{gene}' for gene in top_genes_tmp])
+
+    all_genes_common = np.concatenate(all_genes).tolist() if all_genes else []
     num_unique = len(all_genes_common)
-    adata_unique = ad.AnnData(O_unique)
-    sc.pp.normalize_total(adata_unique, target_sum = 1e3)
-    sc.pp.log1p(adata_unique)
-    sc.pp.highly_variable_genes(adata_unique, flavor="seurat_v3", n_top_genes=num_unique, subset=False) 
-    all_genes_unique = adata_unique.var_names[adata_unique.var['highly_variable'].values].tolist()
-    
-    ###################################### unique genes selection #####################################
-    all_genes = all_genes_common + all_genes_unique
-    
-    return all_genes
+    if unique.shape[1] == 0 or num_unique == 0:
+        all_genes_unique = []
+    else:
+        adata_unique = ad.AnnData(unique)
+        sc.pp.normalize_total(adata_unique, target_sum=1e3)
+        sc.pp.log1p(adata_unique)
+        sc.pp.highly_variable_genes(
+            adata_unique, flavor='seurat_v3', n_top_genes=num_unique, subset=False
+        )
+        all_genes_unique = adata_unique.var_names[adata_unique.var['highly_variable'].values].tolist()
+    return all_genes_common + all_genes_unique
     
 
 
 #####
 def louvain_clustering_adata(mat, setting_k, random_state = 2025, resolution = None, neigh = 50, min_res = 0.01,
                              max_res = 8, max_step = 15, tolerance = 0):
+    """Cluster rows using the historical mixed-resolution workflow.
+
+    When ``resolution`` is omitted, the existing automatic search uses
+    Scanpy's Leiden implementation to locate a resolution yielding
+    ``setting_k`` clusters. When ``resolution`` is supplied, the historical
+    explicit branch uses Scanpy Louvain. The two branches intentionally retain
+    their original algorithms; the returned labels match the algorithm used
+    by the selected branch and the second return value is the actual
+    resolution used.
+    """
     adata_louvain = sc.AnnData(mat)
     sc.pp.neighbors(adata_louvain, n_neighbors=neigh)
+    used_resolution = None
     
     if resolution is None:
         this_step = 0
@@ -1075,6 +962,7 @@ def louvain_clustering_adata(mat, setting_k, random_state = 2025, resolution = N
         
         while this_step < max_step:
             this_resolution = this_min + ((this_max - this_min) / 2)
+            used_resolution = float(this_resolution)
             sc.tl.leiden(adata_louvain, resolution = this_resolution, random_state = random_state)
             res = adata_louvain.obs["leiden"].astype(int)
             this_cluster = len(np.unique(res))
@@ -1096,11 +984,12 @@ def louvain_clustering_adata(mat, setting_k, random_state = 2025, resolution = N
             
     else:
         sc.tl.louvain(adata_louvain, resolution = resolution)
-        
-    
-    label = adata_louvain.obs['leiden']
+        used_resolution = float(resolution)
+
+    label_key = 'leiden' if resolution is None else 'louvain'
+    label = adata_louvain.obs[label_key]
     del adata_louvain
-    return label, this_resolution
+    return label, used_resolution
 
 
 def leiden_clustering_adata(mat, setting_k, random_state = 2025, resolution = None, neigh = 50, min_res = 0.01,
@@ -2614,22 +2503,6 @@ def plot_ligand_receptor_network(pairs, layout='kamada', figsize=(10, 8), save=F
     if save:
         plt.savefig(file_name, dpi=300)
     plt.show()    
-
-
-def drop_lastrow_and_col_l2norm(W_l):
-    # 1) 扔掉最后一行
-    W = W_l[:-1, :].astype(np.float32, copy=False)
-
-    # 2) 每列 L2 范数
-    col_norm = np.linalg.norm(W, axis=0)  # shape: (k,)
-
-    # 3) 防止除以 0（全零列保持为零列）
-    col_norm_safe = np.where(col_norm == 0, 1.0, col_norm)
-
-    # 4) 列归一化
-    W_norm = W / col_norm_safe
-    return W_norm
-
 
 
 ######################################### visualization ################################

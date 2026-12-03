@@ -1,10 +1,22 @@
 name: CommuSpace
 channels:
+  - pytorch
   - conda-forge
   - defaults
 dependencies:
   - numba=0.61.2
-  - numpy=1.26.4
+  - numpy=2.2.6
+  - pandas=2.3.3
+  - scipy=1.15.3
+  - scikit-learn=1.7.2
+  - anndata=0.11.4
+  - matplotlib=3.10.8
+  - statsmodels=0.14.6
+  - joblib=1.5.3
+  - tqdm=4.67.1
+  - seaborn=0.13.2
+  - networkx=3.4.2
+  - pytorch=2.8.0
   - pip=25.3
   - python=3.10.19
   - squidpy==1.6.5
@@ -13,4 +25,9 @@ dependencies:
       - kneed==0.8.5
       - igraph==0.11.9
       - scanpy[louvain]==1.11.5
+
+# CPU/GPU note:
+# The library uses torch on CPU by default. For CUDA, install the matching
+# PyTorch build from https://pytorch.org/get-started/locally/ after creating
+# this environment; the package does not force a CUDA runtime or GPU index.
 
