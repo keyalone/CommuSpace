@@ -1,132 +1,96 @@
-<h1> <p align="center">
-    Communication-space representation of multicellular tissue organization
-</p> </h1>
+# CommuSpace
 
+**Communication-space representation of multicellular tissue organization**
 
+[Installation](#installation) · [Quick start](#quick-start) · [Tutorials](#tutorials) · [Contact](#contact)
 
-**CommuSpace**,  a relational representation framework that embeds cells into a communication space defined by local intercellular communication architecture in spatial transcriptomics data. In this space, similarity reflects shared communication architecture rather than transcriptional identity or neighboring cellular composition alone, allowing transcriptionally distinct cells to converge toward shared organizational states while separating similar phenotypes across distinct communication contexts. Stable organizational states emerge within communication space as recurrent communication ecosystems.
+## Overview
+
+CommuSpace is a Python framework for studying multicellular organization in spatial transcriptomics data through ligand–receptor-mediated intercellular communication. Rather than representing cells by transcriptional identity or neighborhood composition alone, CommuSpace embeds cells into a **communication space** defined by their local communication architecture. In this space, transcriptionally distinct cells can share similar communication contexts, while cells of the same type can occupy distinct organizational states.
+
+CommuSpace constructs a cell-by-neighboring-population-by-ligand–receptor communication tensor and uses nonnegative tensor decomposition to learn interpretable communication programs. The resulting cell representation enables the identification and hierarchical characterization of **communication ecosystems (CEs)**, together with the neighboring cell populations and ligand–receptor pairs that characterize them.
 
 <p align="center">
-  <img src="Fig1.png" width="900"> 
+  <img src="Fig1.png" alt="Overview of the CommuSpace framework" width="800">
 </p>
 
 ## Installation
 
-The supported release target is Python 3.10. Install directly from GitHub:
+We recommend using Python 3.10 in a dedicated Conda environment.
 
 ```bash
+conda create -n CommuSpace python=3.10 -y
+conda activate CommuSpace
+
 git clone https://github.com/keyalone/CommuSpace.git
 cd CommuSpace
-python -m pip install .
+pip install .
 ```
 
-The manuscript environment is also provided in [`environment.yml`](environment.yml):
+Alternatively, use the supplied [`environment.yml`](environment.yml) to create the environment after cloning the repository, then run `pip install .` in the activated environment.
 
-```bash
-conda env create -f environment.yml
-conda activate CommuSpace
-```
-
-Verify an installed package from outside the source checkout:
-
-```bash
-python -c "import CommuSpace as CS; print(CS.__file__)"
-```
-
-The package uses PyTorch for CP decomposition. The package and current CP
-helpers run on CPU by default; GPU execution requires a CUDA-matched PyTorch
-installation selected for the host. `setup.py` does not force a CUDA runtime.
-
-## Repository Contents
-
-The formal package is under `CommuSpace/`, focused tests are under `tests/`,
-and two historical notebooks are under `demo/`. The notebooks are usage
-references and are not claimed here as complete fresh reproductions of the
-paper. The data and historical experiment audit is documented in
-[`REPRODUCIBILITY_CHECKLIST.md`](REPRODUCIBILITY_CHECKLIST.md).
-
-## Cell-level CCI with `cal_cell_L_R`
-
-The formal entry point remains `cal_cell_L_R`. Its default CCI estimator is
-the paper-derived `stMLnet` method. `CommuSpace` is the Python library name;
-it is not the name of the default CCI estimator. The function accepts an
-AnnData object whose
-`obsm['spatial']` contains coordinates, an observation column with cell types,
-and a ligand-receptor table with `from` and `to` columns.
+Verify the installation in Python:
 
 ```python
-from CommuSpace import cal_cell_L_R
-
-communication_tensor, cells, receiver_types, lr_names = cal_cell_L_R(
-    adata,
-    lr_prior,
-    cell_type_col="cell_type",
-    estimator="stMLnet",          # original paper-derived default
-    k=100,
-    kernel="exponential",         # paper default
-    spatial_method="knn",         # knn, radius, or delaunay
-    smoothing_ct=True,
-    smooth_para=0.5,
-)
-
+import CommuSpace as CS
 ```
 
-The lower-level implementation is available as
-`CommuSpace.communication.build_communication_tensor`; the public
-`cal_cell_L_R()` wrapper preserves the historical library entry point.
+## Quick start
 
-The available expression-based estimators are `stMLnet`, `liana_inflow`,
-`spatialcellchat_hill`, and `niches_knn`; `commot` is the precomputed native
-transport adapter. The historical spelling
-`estimator="commuspace"` is retained as an alias for `stMLnet`; it does not
-select a separate original CommuSpace CCI formula. All formal estimators use
-their validated sum aggregation. `kernel` supports `exponential`, `gaussian`,
-`diffusion`, and `flat`. `spatial_method` supports the
-original KNN graph plus the validated `radius` and 2-D `delaunay` graphs;
-radius-specific controls are exposed as `spatial_radius`,
-`spatial_max_neighbors`, `spatial_max_edges`, and `spatial_radius_chunk_size`.
-The legacy `cal_K_neighboorhood` and `cal_cell_L_R` functions accept the same
-spatial graph parameters, while calls that omit them retain the original KNN
-behavior. For `spatial_method="knn"`, `k` and `sigma_factor_dist` apply. For
-`spatial_method="radius"`, `spatial_radius` is required and the optional
-`spatial_max_neighbors`, `spatial_max_edges`, and
-`spatial_radius_chunk_size` controls apply. For `spatial_method="delaunay"`,
-coordinates must be two-dimensional and only `spatial_delaunay_qhull_options`
-is method-specific. Cell-type abundance remains available as an independent
-utility and is not appended to the communication tensor.
+CommuSpace takes two inputs:
 
-Native COMMOT optimal transport is kept external: pass one precomputed
-`(N, N)` cell-pair score matrix per LR pair with `estimator="commot"` and
-`cell_pair_scores`. Matrix rows and columns, and any `receiver_adjacency`,
-must follow `adata.obs_names` exactly. The score sequence must follow the
-same LR pair order as `lr_prior[['from', 'to']]`; no reordering is performed.
+- An `AnnData` object containing nonnegative, preprocessed gene expression in `adata.X`, cell-type annotations in `adata.obs["cell_type"]`, and spatial coordinates in `adata.obsm["spatial"]`.
+- A ligand–receptor table (`lr_prior`) with `from` and `to` columns specifying unique ligand–receptor pairs whose genes are present in the expression matrix.
 
-The four returned objects are the communication tensor and its three aligned
-axes: cell names, cell-type names and LR channel names.
+The following example illustrates the workflow for a small spatial transcriptomics dataset. Replace the file paths with those of your own data.
 
-### Input Requirements
+```python
+import scanpy as sc
+import pandas as pd
+import CommuSpace as CS
 
-`adata` must provide finite nonnegative expression values in `adata.X`, cell
-labels in `adata.obs[cell_type_col]`, cell identifiers in `adata.obs_names`,
-and spatial coordinates in `adata.obsm['spatial']`. `lr_prior` must be a
-nonempty table with unique `from` and `to` columns whose genes occur in
-`adata.var_names`.
+adata = sc.read_h5ad("spatial_data.h5ad")
+lr_prior = pd.read_csv("lr_prior.tsv", sep="\t")
 
-The output tensor has shape `(n_cells, n_receiver_types, n_lr_pairs)` and is a
-pure LR tensor. Cell-type abundance is not appended as a feature channel.
+# 1. Construct the communication tensor
+T, cells, cell_types, lr_pairs = CS.utils.cal_cell_L_R(
+    adata, lr_prior, cell_type_col="cell_type"
+)
 
-The supported spatial networks are KNN, radius, and 2-D Delaunay. The
-supported distance kernels are exponential, gaussian, diffusion, and flat.
-Formal estimators use sum aggregation. The default is KNN + stMLnet +
-exponential kernel with the paper's local distance scale and expression
-smoothing.
+# 2. Learn communication programs and the communication space
+U, V, W, weights, *_ = CS.cp.train_cp_decomposition(T, rank=6)
+adata.obsm["X_commuspace"] = U.detach().cpu().numpy()
 
-## License and Repository
+# 3. Identify communication ecosystems
+Z, labels_by_K, _, _ = CS.utils.louvain_clustering_O_CC(
+    adata, adata.obsm["X_commuspace"], K_list=[7],
+    plot=False, save_pdf=False
+)
+adata.obs["CE"] = pd.Categorical(labels_by_K[7])
+```
 
-CommuSpace is released under the MIT License; see [`LICENSE`](LICENSE).
-Source repository: <https://github.com/keyalone/CommuSpace>.
+`U` represents cells in communication space, while `V` and `W` describe the contributions of neighboring cell populations and ligand–receptor pairs to each communication program, respectively. The rank and number of ecosystems above are illustrative and should be selected for each dataset.
 
+By default, CommuSpace uses a KNN spatial graph, a locally adaptive exponential distance kernel, cell-type-restricted expression smoothing and stMLnet communication scoring. Alternative spatial graphs, distance kernels and communication estimators are available through `cal_cell_L_R()`, including support for externally computed COMMOT scores. See the tutorials for analysis of large spatial datasets.
 
- 
-## Contact information
-Please do not hesitate to contact Dr. Hui-Sheng Li (<lihs@mails.ccnu.edu.cn>) or Prof. Xiao-Fei Zhang (<zhangxf@ccnu.edu.cn>) to seek any clarifications regarding any contents.
+## Tutorials
+
+The following Jupyter notebooks demonstrate the application of CommuSpace to human breast cancer spatial transcriptomics data.
+
+| Tutorial | Notebook |
+| :--- | :--- |
+| Communication ecosystems in tumor architecture and specialized boundary states | [BC_rep.ipynb](demo/BC_rep.ipynb) |
+| Ecosystem-associated CD8+ T-cell heterogeneity in the tumor microenvironment | [BC_CD8.ipynb](demo/BC_CD8.ipynb) |
+
+The notebooks are being updated to match the current package interface.
+
+## Contact
+
+For installation problems, bug reports or feature requests, please open an issue on [GitHub](https://github.com/keyalone/CommuSpace/issues).
+
+For questions about the method or its biological applications, please contact:
+
+- Dr. Hui-Sheng Li — [lihs@mails.ccnu.edu.cn](mailto:lihs@mails.ccnu.edu.cn)
+- Prof. Xiao-Fei Zhang — [zhangxf@ccnu.edu.cn](mailto:zhangxf@ccnu.edu.cn)
+
+CommuSpace is distributed under the [MIT License](LICENSE).
